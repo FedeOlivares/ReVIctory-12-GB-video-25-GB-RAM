@@ -36,7 +36,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -104,6 +104,146 @@ pub(crate) fn live_at_start() -> bool {
 fn blas_refit_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_REFIT").is_none_or(|v| v != "0"))
+}
+
+/// Whether deterministic O(1) BLAS eviction from `RtBvhHeapFree` (`+0x0bfafb0`)
+/// is enabled (`VICTORY_HWRT_BLAS_FREE`, default ON; `=0` disables).
+fn blas_free_hook_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HWRT_BLAS_FREE").is_none_or(|v| v != "0"))
+}
+
+/// Whether redundant guest BLAS compaction (`byte_14840D8B0` / `byte_14840D8B1`)
+/// is disabled once post-`sub_140BFB0B0` init (`VICTORY_HWRT_NO_COMPACT`,
+/// default ON; `=0` keeps stock compaction).
+fn no_guest_compact_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HWRT_NO_COMPACT").is_none_or(|v| v != "0"))
+}
+
+/// Whether static streamed geometry inside `g_root_cbv0_remap_dst`
+/// (`0x7_0000_0000..0xd_0000_0000`, Scarlett `PAGE_GRAPHICS_READONLY`)
+/// bypasses per-frame CPU re-hashing (`VICTORY_HWRT_STREAM_IMMUTABLE`,
+/// default ON; `=0` forces full re-hashing every frame).
+fn stream_immutable_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HWRT_STREAM_IMMUTABLE").is_none_or(|v| v != "0"))
+}
+
+// Retail title image RVAs verified in `game_scarlett_master.exe` v1.0.2.1:
+// - `byte_14840D8B0` / `byte_14840D8B1`: static / dynamic BLAS compaction enables
+// - `g_root_cbv0_remap_size` / `g_root_cbv0_remap_dst`: 24 GiB GPU-RO streaming alias
+const COMPACT_STATIC_RVA: usize = 0x0840_D8B0;
+const COMPACT_DYNAMIC_RVA: usize = 0x0840_D8B1;
+const STREAM_RO_SIZE_RVA: usize = 0x09E1_DAC8;
+const STREAM_RO_DST_RVA: usize = 0x09E1_DAD0;
+
+static TITLE_IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
+static TITLE_IMAGE_SIZE: AtomicUsize = AtomicUsize::new(0);
+static STREAM_RO_BASE: AtomicU64 = AtomicU64::new(0);
+static STREAM_RO_END: AtomicU64 = AtomicU64::new(0);
+
+/// Records the mapped title PE image `[base, base + size)` for post-init
+/// compaction elimination and O(1) read-only streaming-alias range lookup.
+pub fn set_title_image(base: usize, size: usize) {
+    TITLE_IMAGE_BASE.store(base, Ordering::Release);
+    TITLE_IMAGE_SIZE.store(size, Ordering::Release);
+    STREAM_RO_BASE.store(0, Ordering::Release);
+    STREAM_RO_END.store(0, Ordering::Release);
+}
+
+/// Lazily reads `[g_root_cbv0_remap_dst, dst + size)` from the mapped title
+/// image once initialized by `sub_141E6C110`, returning `(base, end)` or `(0, 0)`.
+#[inline]
+fn stream_ro_window() -> (u64, u64) {
+    if !stream_immutable_enabled() {
+        return (0, 0);
+    }
+    let end = STREAM_RO_END.load(Ordering::Acquire);
+    if end != 0 {
+        return (STREAM_RO_BASE.load(Ordering::Relaxed), end);
+    }
+    let base = TITLE_IMAGE_BASE.load(Ordering::Acquire);
+    let size = TITLE_IMAGE_SIZE.load(Ordering::Relaxed);
+    if base == 0 || STREAM_RO_DST_RVA + 8 > size || STREAM_RO_SIZE_RVA + 8 > size {
+        return (0, 0);
+    }
+    // SAFETY: title image stays mapped for process lifetime; bounds verified above.
+    let (dst, len) = unsafe {
+        (
+            ((base + STREAM_RO_DST_RVA) as *const u64).read_volatile(),
+            ((base + STREAM_RO_SIZE_RVA) as *const u64).read_volatile(),
+        )
+    };
+    if dst == 0 || len == 0 {
+        return (0, 0);
+    }
+    let Some(stop) = dst.checked_add(len) else {
+        return (0, 0);
+    };
+    STREAM_RO_BASE.store(dst, Ordering::Relaxed);
+    STREAM_RO_END.store(stop, Ordering::Release);
+    tracing::info!(
+        dst = format_args!("{dst:#x}"),
+        size_mb = len >> 20,
+        "hwrt: GPU-RO streaming alias cached for O(1) static geometry immutability (VICTORY_HWRT_STREAM_IMMUTABLE)"
+    );
+    (dst, stop)
+}
+
+/// Whether `va` lies inside the title's hardware read-only streaming alias
+/// (`g_root_cbv0_remap_dst`, `0x7_0000_0000..0xd_0000_0000`), where cached
+/// VB/IB geometry is immutable until explicitly unmapped/remapped or filled.
+#[inline]
+pub(crate) fn is_stream_readonly_va(va: u64) -> bool {
+    let (lo, hi) = stream_ro_window();
+    hi > lo && va >= lo && va < hi
+}
+
+/// Whether `[range_lo, range_hi)` lies wholly inside the GPU-RO streaming alias.
+#[cfg(test)]
+#[inline]
+pub(crate) fn is_stream_readonly_range(range_lo: u64, range_hi: u64) -> bool {
+    let (lo, hi) = stream_ro_window();
+    hi > lo && range_lo >= lo && range_hi <= hi && range_lo < range_hi
+}
+
+/// Zeroes `byte_14840D8B0` (static BLAS compaction) and `byte_14840D8B1`
+/// (dynamic BLAS compaction) strictly after `sub_140BFB0B0` init, eliminating
+/// no-op `CopyAS(COMPACT)` calls, postbuild readback barriers, and 2× guest
+/// `RtBvhHeap` churn without ever causing a 0-byte `sub_145BBD8F0(0)` buffer.
+fn disable_guest_compaction_at(base: usize, size: usize) -> Option<(u8, u8)> {
+    if base == 0 || COMPACT_DYNAMIC_RVA + 1 > size {
+        return None;
+    }
+    // SAFETY: mapped title image; bounds checked above.
+    unsafe {
+        let p_static = (base + COMPACT_STATIC_RVA) as *mut u8;
+        let p_dynamic = (base + COMPACT_DYNAMIC_RVA) as *mut u8;
+        let prev_s = p_static.read_volatile();
+        let prev_d = p_dynamic.read_volatile();
+        p_static.write_volatile(0);
+        p_dynamic.write_volatile(0);
+        Some((prev_s, prev_d))
+    }
+}
+
+fn disable_guest_compaction_once() {
+    if !no_guest_compact_enabled() || !requested() {
+        return;
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let base = TITLE_IMAGE_BASE.load(Ordering::Acquire);
+        let size = TITLE_IMAGE_SIZE.load(Ordering::Relaxed);
+        if let Some((prev_static, prev_dynamic)) = disable_guest_compaction_at(base, size) {
+            tracing::info!(
+                prev_static,
+                prev_dynamic,
+                "hwrt: disabled redundant guest BLAS compaction post-init (VICTORY_HWRT_NO_COMPACT)"
+            );
+        }
+    });
 }
 
 /// Queries the host D3D12 device's DXR raytracing tier.
@@ -1530,6 +1670,20 @@ impl BlasLru {
             }
         }
         self.last.insert(dest, frame);
+    }
+
+    /// Forgets a single BLAS key in O(1) when `RtBvhHeapFree` releases its
+    /// guest VA inside `qword_148420808`. Returns whether `key` was removed
+    /// from [`Self::evicted`].
+    fn forget_single(&mut self, key: u64) -> bool {
+        self.last.remove(&key);
+        self.recipes.remove(&key);
+        let evicted_removed = self.evicted.remove(&key).is_some();
+        self.rebuilding.remove(&key);
+        if !self.wanted.is_empty() {
+            self.wanted.retain(|&k| k != key);
+        }
+        evicted_removed
     }
 
     /// Forgets the BLASes `gone` names (the title freed their memory).
@@ -3456,6 +3610,21 @@ impl HwRtManager {
         });
     }
 
+    /// Removes a single guest BLAS VA from `shown` in O(1) and retires its host
+    /// buffer safely behind active GPU fences.
+    fn hide_single(&self, key: u64) -> bool {
+        let old = {
+            let mut shown = self.shown.write().unwrap_or_else(|e| e.into_inner());
+            shown.remove(&key)
+        };
+        if let Some(entry) = old {
+            retire(entry);
+            true
+        } else {
+            false
+        }
+    }
+
     /// No top level names these addresses any more.
     fn hide(&self, gone: impl Fn(u64) -> bool) {
         let mut shown = self.shown.write().unwrap_or_else(|e| e.into_inner());
@@ -3492,12 +3661,13 @@ impl HwRtManager {
         if let Some(entry) = found {
             // The title writes a meshlet buffer before it records the builds
             // that read it, not between two of a frame: one look a frame.
-            // Check the 16-byte header every frame (fast stack read, catches
-            // reused addresses immediately) and run the full-buffer stamp every
-            // MESHLET_FULL_RECHECK_FRAMES frames (or every frame if `always`).
+            // Streamed static IBs inside `g_root_cbv0_remap_dst`
+            // (`PAGE_GRAPHICS_READONLY`) are immutable until unmapped
+            // (`forget_geometry_range`), so they skip both the 16-byte header
+            // read and the periodic full-buffer re-hash.
             let still = if !meshlet_check() {
                 true
-            } else if entry.checked_at.load(Ordering::Relaxed) == frame {
+            } else if is_stream_readonly_va(ib_aligned) || entry.checked_at.load(Ordering::Relaxed) == frame {
                 MESHLET_LOOKS[0].fetch_add(1, Ordering::Relaxed);
                 true
             } else {
@@ -5227,6 +5397,10 @@ pub fn prebuild_info(
         return;
     }
     let Some(mgr) = manager() else { return };
+    // Guaranteed post-`sub_140BFB0B0`/`sub_145BBD8F0` init (verified via IDA
+    // callgraph): zeroing guest compaction flags here prevents even the startup
+    // BLAS wave from setting `ALLOW_COMPACTION` and triggering postbuild/copy.
+    disable_guest_compaction_once();
     // SAFETY: checked non-null inputs.
     let inp = unsafe { inputs.read_unaligned() };
     let mut host_geoms = Vec::new();
@@ -5403,6 +5577,7 @@ fn postbuild_answer(info_type: u32, told: u64) -> PostbuildAnswer {
 
 /// `XboxBvhBuilder::BuildRaytracingAccelerationStructureBatched2X`.
 pub fn build_batched2(list: This, num_descs: u32, descs: *const XboxBatchedBuildDesc2) {
+    disable_guest_compaction_once();
     if list.is_null() || descs.is_null() || num_descs == 0 {
         return;
     }
@@ -5730,6 +5905,75 @@ pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Re
         STATS[7].fetch_add(1, Ordering::Relaxed);
     }
     Some((mgr.empty_tlas.gpu_va, mgr.empty_tlas.buffer.clone()))
+}
+
+/// Deterministic O(1) BLAS eviction fed by `RtBvhHeapFree` (`RVA +0x00BFAFB0`).
+///
+/// The title sub-allocates all BLAS buffers inside a persistent 500 MiB
+/// `RtBvhHeap` (`qword_148420808`) that never calls `VirtualFree`/`XMemFree`,
+/// so `title_memory_freed` never fires on BLAS eviction. Calling this when
+/// `RtBvhHeapFree` frees `guest_va` (already 2-frame GPU-fence-deferred by
+/// `sub_140BFAEA0`, with in-flight host buffers additionally pinned by
+/// `retire`/`BlasRefs`) prevents the 1.5 GiB host BLAS VRAM leak and eliminates
+/// stale VA collisions on recycled sub-heap addresses.
+pub extern "system" fn on_blas_freed(guest_va: u64) {
+    if guest_va == 0 || !requested() || !blas_free_hook_enabled() {
+        return;
+    }
+    let Some(mgr) = manager() else { return };
+    let removed = {
+        let mut map = mgr.as_map.write().unwrap_or_else(|e| e.into_inner());
+        map.remove(&guest_va).is_some()
+    };
+    if removed {
+        let mut retired_tlas = None;
+        {
+            let mut tlas = mgr.tlas_map.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = tlas.iter().position(|&(va, ..)| va == guest_va) {
+                retired_tlas = Some(tlas.swap_remove(pos).2);
+            }
+        }
+        if let Some(buf) = retired_tlas {
+            retire_resource(buf);
+        }
+    }
+    let hidden = mgr.hide_single(guest_va);
+    let wait_removed = {
+        let mut q = mgr.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.waiting.remove(guest_va).is_some()
+    };
+    let evicted_removed = {
+        let mut lru = mgr.lru.lock().unwrap_or_else(|e| e.into_inner());
+        lru.forget_single(guest_va)
+    };
+    if hidden || wait_removed || evicted_removed {
+        mgr.as_map_version.fetch_add(1, Ordering::Release);
+    }
+    let count = u64::from(removed) + u64::from(wait_removed);
+    if count > 0 {
+        STATS[5].fetch_add(count, Ordering::Relaxed);
+    }
+}
+
+/// Evicts cached IB geometry (`decoded_ibs`, `validated_ibs`) intersecting
+/// `[at, at + len)` when streaming chunks are released or overwritten in-place
+/// (e.g. `uma_hooks::vertex_copy_filled`), without disturbing `as_map` BLAS
+/// outputs.
+pub fn forget_geometry_range(at: usize, len: usize) {
+    if len == 0 || !requested() {
+        return;
+    }
+    let lo = at as u64;
+    let hi = lo.saturating_add(len as u64);
+    let Some(mgr) = manager() else { return };
+    {
+        let mut ibs = mgr.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
+        ibs.retain(|&(ib_va, ..), _| !(lo <= ib_va && ib_va < hi));
+    }
+    {
+        let mut vibs = mgr.validated_ibs.write().unwrap_or_else(|e| e.into_inner());
+        vibs.retain(|&(ib_va, ..), _| !(lo <= ib_va && ib_va < hi));
+    }
 }
 
 /// Evicts any host acceleration structures keyed inside `[at, at + len)` when
@@ -6282,5 +6526,76 @@ mod tests {
         assert_eq!(wanted[0].1.source_va, 0);
         assert_eq!(wanted[1].0, 0xB);
         assert_eq!(wanted[1].1.dest_va, 0xB);
+    }
+
+    #[test]
+    fn blas_lru_and_backlog_single_key_eviction_are_exact() {
+        let mut backlog: Backlog<u32> = Backlog::new();
+        backlog.push(0x1000, 1, super::BlasJob::Build, 64);
+        backlog.push(0x2000, 2, super::BlasJob::Build, 64);
+        backlog.push(0x3000, 3, super::BlasJob::Build, 64);
+        assert!(backlog.remove(0x9999).is_none());
+        assert!(backlog.remove(0x2000).is_some());
+        assert!(!backlog.contains(0x2000));
+        assert_eq!(backlog.len(), 2);
+        assert_eq!(backlog.keys().collect::<Vec<_>>(), vec![0x1000, 0x3000]);
+
+        let mut lru = super::BlasLru::new(10);
+        let mk = |va: u64| super::OwnedBuild {
+            dest_va: va,
+            source_va: 0,
+            is_tlas: false,
+            is_rehydrate: false,
+            flags: 0,
+            num_descs: 1,
+            instance_descs_va: 0,
+            geometries: Vec::new(),
+            postbuild: Vec::new(),
+        };
+        lru.asked(&mk(0x1000), 1);
+        lru.asked(&mk(0x2000), 1);
+        lru.evict(0x2000);
+        lru.wanted.push(0x2000);
+        assert!(!lru.forget_single(0x1000));
+        assert!(!lru.recipes.contains_key(&0x1000));
+        assert!(!lru.last.contains_key(&0x1000));
+        assert!(lru.forget_single(0x2000));
+        assert!(!lru.evicted.contains_key(&0x2000));
+        assert!(lru.wanted.is_empty());
+    }
+
+    #[test]
+    fn compaction_disable_and_stream_ro_window_work_on_synthetic_image() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let img_size = super::STREAM_RO_DST_RVA + 0x1000;
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), img_size, MEM_RESERVE, PAGE_READWRITE) as usize;
+            assert_ne!(base, 0);
+            for rva in [super::COMPACT_STATIC_RVA, super::STREAM_RO_SIZE_RVA] {
+                let page = (base + rva) & !0xfff;
+                assert!(!VirtualAlloc(page as *const _, 0x2000, MEM_COMMIT, PAGE_READWRITE).is_null());
+            }
+            ((base + super::COMPACT_STATIC_RVA) as *mut u8).write(1);
+            ((base + super::COMPACT_DYNAMIC_RVA) as *mut u8).write(1);
+            ((base + super::STREAM_RO_DST_RVA) as *mut u64).write(0x7_0000_0000);
+            ((base + super::STREAM_RO_SIZE_RVA) as *mut u64).write(0x6_0000_0000);
+
+            assert_eq!(super::disable_guest_compaction_at(base, img_size), Some((1, 1)));
+            assert_eq!(((base + super::COMPACT_STATIC_RVA) as *const u8).read(), 0);
+            assert_eq!(((base + super::COMPACT_DYNAMIC_RVA) as *const u8).read(), 0);
+
+            let prev_b = super::TITLE_IMAGE_BASE.load(std::sync::atomic::Ordering::Relaxed);
+            let prev_s = super::TITLE_IMAGE_SIZE.load(std::sync::atomic::Ordering::Relaxed);
+            super::set_title_image(base, img_size);
+            assert!(super::is_stream_readonly_va(0x7_0000_0000));
+            assert!(super::is_stream_readonly_va(0xc_ffff_ffff));
+            assert!(!super::is_stream_readonly_va(0x6_ffff_ffff));
+            assert!(!super::is_stream_readonly_va(0xd_0000_0000));
+            assert!(super::is_stream_readonly_range(0x7_1234_0000, 0x7_1235_0000));
+            assert!(!super::is_stream_readonly_range(0xc_ffff_f000, 0xd_0000_1000));
+            super::set_title_image(prev_b, prev_s);
+
+            VirtualFree(base as *mut _, 0, MEM_RELEASE);
+        }
     }
 }
