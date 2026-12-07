@@ -114,12 +114,13 @@ fn blas_free_hook_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_HWRT_BLAS_FREE").is_none_or(|v| v != "0"))
 }
 
-/// Whether redundant guest BLAS compaction (`byte_14840D8B0` / `byte_14840D8B1`)
-/// is disabled once post-`sub_140BFB0B0` init (`VICTORY_HWRT_NO_COMPACT`,
-/// default ON; `=0` keeps stock compaction).
+/// Whether guest BLAS compaction (`byte_14840D8B0` / `byte_14840D8B1`) is
+/// disabled once post-`sub_140BFB0B0` init (`VICTORY_HWRT_NO_COMPACT=1`,
+/// default OFF — disabling guest compaction overflows the title's fixed
+/// 500 MiB `RtBvhHeap` and causes ~75x BLAS eviction churn).
 fn no_guest_compact_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HWRT_NO_COMPACT").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HWRT_NO_COMPACT").is_some_and(|v| v == "1"))
 }
 
 /// Whether static streamed geometry inside `g_root_cbv0_remap_dst`
@@ -4084,7 +4085,9 @@ impl HwRtManager {
             }
         }
         // Complete all concurrent BLAS builds/refits in this wave without
-        // draining unrelated graphics/compute work in flight.
+        // draining unrelated graphics/compute work in flight. Include AS_WRITE
+        // and UNORDERED_ACCESS in AccessAfter so subsequent waves/refits see
+        // prior builds (WAW) as well as shading/TLAS reads (RAW).
         if let Some(list7) = list7 {
             let sync_after = D3D12_BARRIER_SYNC_ALL_SHADING
                 | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
@@ -4093,8 +4096,11 @@ impl HwRtManager {
             let gb = D3D12_GLOBAL_BARRIER {
                 SyncBefore: D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
                 SyncAfter: sync_after,
-                AccessBefore: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
-                AccessAfter: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
+                AccessBefore: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE
+                    | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                AccessAfter: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
+                    | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE
+                    | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
             };
             let group = D3D12_BARRIER_GROUP {
                 Type: D3D12_BARRIER_TYPE_GLOBAL,
@@ -4215,17 +4221,23 @@ impl HwRtManager {
             0
         };
 
-        // Ensure prior skinning/compute writes to VBs/IBs and prior BLAS builds
-        // are visible to this batch without stalling unrelated graphics/copy work.
+        // Ensure prior skinning/compute writes to VBs/IBs, prior BLAS builds,
+        // and any in-flight `TraceRayInline` reads of in-place reused BLAS
+        // buffers (WAR!) complete before this batch builds/refits into them.
         if let Some(list7) = list.list.list7() {
             let gb = D3D12_GLOBAL_BARRIER {
                 SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING
-                    | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+                    | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+                    | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE
+                    | D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO,
                 SyncAfter: D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
                 AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                    | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
                     | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
                 AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE
-                    | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
+                    | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                    | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
+                    | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
             };
             let group = D3D12_BARRIER_GROUP {
                 Type: D3D12_BARRIER_TYPE_GLOBAL,
@@ -5357,7 +5369,38 @@ impl HwRtManager {
             list.keep(&dest_as.buffer);
 
             // SAFETY: open list, live resources kept on list.
+            // `alloc_or_reuse_as` reuses the host TLAS buffer in place across
+            // frames, and under `VICTORY_PRECISE_BARRIERS` the title's console
+            // barrier only covers its shadow buffer, not our host `dest_as`.
+            // Wait for any prior `TraceRayInline` reads / AS operations to
+            // finish before overwriting `dest_as` in place (WAR/WAW hazard!).
+            let list7 = list.list.list7();
             unsafe {
+                if let Some(list7) = list7 {
+                    let pre_gb = D3D12_GLOBAL_BARRIER {
+                        SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING
+                            | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+                            | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE
+                            | D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO,
+                        SyncAfter: D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+                        AccessBefore: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
+                            | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE
+                            | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                        AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+                            | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
+                            | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE
+                            | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    };
+                    let pre_group = D3D12_BARRIER_GROUP {
+                        Type: D3D12_BARRIER_TYPE_GLOBAL,
+                        NumBarriers: 1,
+                        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &pre_gb },
+                    };
+                    list7.Barrier(&[pre_group]);
+                } else {
+                    let pre_uav = uav_barrier_for(&dest_as.buffer);
+                    list4.ResourceBarrier(std::slice::from_ref(&pre_uav));
+                }
                 list4.BuildRaytracingAccelerationStructure(
                     &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
                         DestAccelerationStructureData: dest_as.gpu_va,
@@ -5367,12 +5410,36 @@ impl HwRtManager {
                     },
                     None,
                 );
+                if let Some(list7) = list7 {
+                    let post_gb = D3D12_GLOBAL_BARRIER {
+                        SyncBefore: D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+                        SyncAfter: D3D12_BARRIER_SYNC_ALL_SHADING
+                            | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+                            | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE
+                            | D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO,
+                        AccessBefore: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE
+                            | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                        AccessAfter: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
+                            | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE
+                            | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    };
+                    let post_group = D3D12_BARRIER_GROUP {
+                        Type: D3D12_BARRIER_TYPE_GLOBAL,
+                        NumBarriers: 1,
+                        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &post_gb },
+                    };
+                    list7.Barrier(&[post_group]);
+                }
                 let mut post: [D3D12_RESOURCE_BARRIER; 3] = [
-                    uav_barrier_for(&dest_as.buffer),
+                    D3D12_RESOURCE_BARRIER::default(),
                     D3D12_RESOURCE_BARRIER::default(),
                     D3D12_RESOURCE_BARRIER::default(),
                 ];
-                let mut post_n = 1usize;
+                let mut post_n = 0usize;
+                if list7.is_none() {
+                    post[post_n] = uav_barrier_for(&dest_as.buffer);
+                    post_n += 1;
+                }
                 if let Some(ref dst_inst_buf) = dst_inst_used {
                     post[post_n] = crate::host::transition(
                         dst_inst_buf,
@@ -5389,7 +5456,9 @@ impl HwRtManager {
                     );
                     post_n += 1;
                 }
-                list4.ResourceBarrier(&post[..post_n]);
+                if post_n > 0 {
+                    list4.ResourceBarrier(&post[..post_n]);
+                }
             }
             self.emit_postbuild(list, &list4, dest_as.gpu_va, info.ResultDataMaxSizeInBytes, &b.postbuild);
             STATS[13].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
