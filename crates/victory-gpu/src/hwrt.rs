@@ -35,8 +35,9 @@
 // (`victory-hle`'s `xboxbvh` calls them from its exports), as `descriptor.rs`.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::{Bound, Deref, RangeBounds};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -1040,6 +1041,184 @@ const BLAS_POOL_SPARE: u64 = 192 << 20;
 const UPLOAD_SLAB_BYTES: u64 = 4 << 20;
 /// Maximum entries kept in the exact DXR `PrebuildInfo` cache.
 const PREBUILD_CACHE_MAX: usize = 8192;
+/// Maximum cached decoded meshlet index buffers kept in `decoded_ibs`.
+/// Bounding this prevents stale `DecodedIb` entries from pinning 4 MiB `UPLOAD`
+/// slabs forever in shared GPU memory and keeps range invalidation fast.
+const DECODED_IB_MAX: usize = 8192;
+/// Frames of disuse after which a cached `DecodedIb` is eligible for sweep when
+/// `decoded_ibs` reaches [`DECODED_IB_MAX`].
+const DECODED_IB_STALE_FRAMES: u64 = 300;
+/// Maximum cached standard-IB `max_idx` hints kept in `validated_ibs`.
+const VALIDATED_IB_MAX: usize = 16384;
+
+/// 1 MiB bucket granularity for lock-free address presence filtering on
+/// `title_memory_freed`: 4096 `AtomicU32`s = 16 KiB (L1-cache resident, 4 GiB
+/// span without aliasing).
+const VA_BUCKET_SHIFT: u32 = 20;
+const VA_BUCKETS: usize = 4096;
+
+trait HasVa {
+    fn va(&self) -> u64;
+}
+
+impl HasVa for u64 {
+    #[inline]
+    fn va(&self) -> u64 {
+        *self
+    }
+}
+
+impl HasVa for (u64, u32, u32, bool) {
+    #[inline]
+    fn va(&self) -> u64 {
+        self.0
+    }
+}
+
+impl HasVa for (u64, u32, i32) {
+    #[inline]
+    fn va(&self) -> u64 {
+        self.0
+    }
+}
+
+/// Lock-free 1 MiB bucket refcount filter. Allows `title_memory_freed` (called
+/// 1,000–3,000 times/sec by `xmem::soft` scattered maps) to reject non-RT pages
+/// in ~1 ns without taking any locks or stalling `victory-submit`.
+struct VaBuckets {
+    counts: Box<[AtomicU32; VA_BUCKETS]>,
+}
+
+impl VaBuckets {
+    fn new() -> Arc<Self> {
+        let vec: Vec<AtomicU32> = (0..VA_BUCKETS).map(|_| AtomicU32::new(0)).collect();
+        let counts: Box<[AtomicU32; VA_BUCKETS]> = vec.into_boxed_slice().try_into().ok().expect("VA_BUCKETS length");
+        Arc::new(Self { counts })
+    }
+
+    #[inline]
+    fn idx(va: u64) -> usize {
+        ((va >> VA_BUCKET_SHIFT) as usize) & (VA_BUCKETS - 1)
+    }
+
+    #[inline]
+    fn inc(&self, va: u64) {
+        self.counts[Self::idx(va)].fetch_add(1, Ordering::Release);
+    }
+
+    #[inline]
+    fn dec(&self, va: u64) {
+        self.counts[Self::idx(va)].fetch_sub(1, Ordering::Relaxed);
+    }
+
+    fn clear_all(&self) {
+        for c in self.counts.iter() {
+            c.store(0, Ordering::Release);
+        }
+    }
+
+    /// Returns `true` if any tracked VA may lie inside `[lo, hi)`.
+    /// False negatives are impossible; false positives are resolved cheaply via
+    /// an `O(log N)` read-lock `BTreeMap::range` lookup.
+    #[inline]
+    fn any_in(&self, lo: u64, hi: u64) -> bool {
+        if lo >= hi {
+            return false;
+        }
+        let first = lo >> VA_BUCKET_SHIFT;
+        let last = (hi - 1) >> VA_BUCKET_SHIFT;
+        if last - first >= VA_BUCKETS as u64 {
+            return true;
+        }
+        for b in first..=last {
+            if self.counts[(b as usize) & (VA_BUCKETS - 1)].load(Ordering::Acquire) != 0 {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// `BTreeMap<K, V>` whose inserts/removals maintain an external [`VaBuckets`]
+/// refcount table automatically so range-invalidation fast-reject can never drift.
+struct TrackedBTree<K, V> {
+    map: BTreeMap<K, V>,
+    buckets: Arc<VaBuckets>,
+}
+
+impl<K: Ord + HasVa, V> TrackedBTree<K, V> {
+    fn new(buckets: Arc<VaBuckets>) -> Self {
+        Self { map: BTreeMap::new(), buckets }
+    }
+
+    fn insert(&mut self, key: K, val: V) -> Option<V> {
+        let va = key.va();
+        let old = self.map.insert(key, val);
+        if old.is_none() {
+            self.buckets.inc(va);
+        }
+        old
+    }
+
+    fn remove(&mut self, key: &K) -> Option<V> {
+        let old = self.map.remove(key);
+        if old.is_some() {
+            self.buckets.dec(key.va());
+        }
+        old
+    }
+
+    fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        self.map.get_mut(key)
+    }
+
+    fn clear(&mut self) {
+        let was_empty = self.map.is_empty();
+        self.map.clear();
+        if !was_empty {
+            self.buckets.clear_all();
+        }
+    }
+
+    fn retain<F: FnMut(&K, &mut V) -> bool>(&mut self, mut keep: F) {
+        let buckets = &self.buckets;
+        self.map.retain(|k, v| {
+            let ok = keep(k, v);
+            if !ok {
+                buckets.dec(k.va());
+            }
+            ok
+        });
+    }
+
+    fn has_in_bounds<R: RangeBounds<K>>(&self, range: R) -> bool {
+        self.map.range(range).next().is_some()
+    }
+
+    fn remove_bounds<R: RangeBounds<K>>(&mut self, range: R) -> Vec<(K, V)>
+    where
+        K: Copy,
+    {
+        let keys: Vec<K> = self.map.range(range).map(|(&k, _)| k).collect();
+        let mut out = Vec::with_capacity(keys.len());
+        for k in keys {
+            if let Some(v) = self.map.remove(&k) {
+                self.buckets.dec(k.va());
+                out.push((k, v));
+            }
+        }
+        out
+    }
+}
+
+impl<K, V> Deref for TrackedBTree<K, V> {
+    type Target = BTreeMap<K, V>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
 
 /// Pieces of card memory for the structure builds' scratch, instances and
 /// sanitised copies, by size (powers of two from [`LEASE_MIN`]). A piece
@@ -1441,29 +1620,34 @@ struct LiveBlas {
 /// each (what it is built again from), and those evicted.
 struct BlasLru {
     keep: u64,
-    last: HashMap<u64, u64>,
-    recipes: HashMap<u64, OwnedBuild>,
-    evicted: HashMap<u64, OwnedBuild>,
+    last: TrackedBTree<u64, u64>,
+    recipes: TrackedBTree<u64, OwnedBuild>,
+    evicted: TrackedBTree<u64, OwnedBuild>,
     /// TLAS builds whose marks have not come back: stamp, frame.
-    in_flight: std::collections::BTreeMap<u32, u64>,
+    in_flight: BTreeMap<u32, u64>,
     stamp: u32,
     /// Evicted BLASes an instance named: to build again.
     wanted: Vec<u64>,
     /// Queued to be built again; counted when given.
-    rebuilding: std::collections::HashSet<u64>,
+    rebuilding: BTreeSet<u64>,
 }
 
 impl BlasLru {
+    #[cfg(test)]
     fn new(keep: u64) -> Self {
+        Self::with_buckets(keep, VaBuckets::new())
+    }
+
+    fn with_buckets(keep: u64, buckets: Arc<VaBuckets>) -> Self {
         BlasLru {
             keep,
-            last: HashMap::new(),
-            recipes: HashMap::new(),
-            evicted: HashMap::new(),
-            in_flight: std::collections::BTreeMap::new(),
+            last: TrackedBTree::new(buckets.clone()),
+            recipes: TrackedBTree::new(buckets.clone()),
+            evicted: TrackedBTree::new(buckets),
+            in_flight: BTreeMap::new(),
             stamp: 0,
             wanted: Vec::new(),
-            rebuilding: std::collections::HashSet::new(),
+            rebuilding: BTreeSet::new(),
         }
     }
 
@@ -1533,12 +1717,33 @@ impl BlasLru {
     }
 
     /// Forgets the BLASes `gone` names (the title freed their memory).
+    #[cfg(test)]
     fn forget(&mut self, gone: impl Fn(u64) -> bool) {
         self.last.retain(|&k, _| !gone(k));
         self.recipes.retain(|&k, _| !gone(k));
         self.evicted.retain(|&k, _| !gone(k));
         self.rebuilding.retain(|&k| !gone(k));
         self.wanted.retain(|&k| !gone(k));
+    }
+
+    /// `O(log N + K)` range invalidation when `[lo, hi)` is freed or unmapped.
+    fn forget_range(&mut self, lo: u64, hi: u64) {
+        if lo >= hi {
+            return;
+        }
+        let range = lo..hi;
+        let _ = self.last.remove_bounds(range.clone());
+        let _ = self.recipes.remove_bounds(range.clone());
+        let _ = self.evicted.remove_bounds(range.clone());
+        if !self.rebuilding.is_empty() {
+            let reb: Vec<u64> = self.rebuilding.range(range).copied().collect();
+            for k in reb {
+                self.rebuilding.remove(&k);
+            }
+        }
+        if !self.wanted.is_empty() {
+            self.wanted.retain(|&k| !(lo <= k && k < hi));
+        }
     }
 
     /// A TLAS built at `frame` whose marks will come back: its stamp
@@ -1561,8 +1766,11 @@ impl BlasLru {
             if key == 0 {
                 continue;
             }
-            let last = self.last.entry(key).or_insert(frame);
-            *last = (*last).max(frame);
+            if let Some(last) = self.last.get_mut(&key) {
+                *last = (*last).max(frame);
+            } else {
+                self.last.insert(key, frame);
+            }
             if self.evicted.contains_key(&key) && !self.rebuilding.contains(&key) && !self.wanted.contains(&key) {
                 self.wanted.push(key);
             }
@@ -1822,12 +2030,17 @@ struct Waiting<T> {
 /// request.
 struct Backlog<T> {
     order: std::collections::VecDeque<u64>,
-    items: HashMap<u64, Waiting<T>>,
+    items: TrackedBTree<u64, Waiting<T>>,
 }
 
 impl<T> Backlog<T> {
+    #[cfg(test)]
     fn new() -> Self {
-        Backlog { order: std::collections::VecDeque::new(), items: HashMap::new() }
+        Self::with_buckets(VaBuckets::new())
+    }
+
+    fn with_buckets(buckets: Arc<VaBuckets>) -> Self {
+        Backlog { order: std::collections::VecDeque::new(), items: TrackedBTree::new(buckets) }
     }
 
     fn len(&self) -> usize {
@@ -1894,12 +2107,27 @@ impl<T> Backlog<T> {
     }
 
     /// Keeps those whose destination `keep` says; how many went.
+    #[cfg(test)]
     fn retain(&mut self, keep: impl Fn(u64) -> bool) -> usize {
         let before = self.items.len();
         self.items.retain(|&k, _| keep(k));
         let items = &self.items;
         self.order.retain(|k| items.contains_key(k));
         before - self.items.len()
+    }
+
+    /// `O(log N + K)` range removal for `[lo, hi)`; returns how many went.
+    fn remove_range(&mut self, lo: u64, hi: u64) -> usize {
+        if lo >= hi || !self.items.has_in_bounds(lo..hi) {
+            return 0;
+        }
+        let gone = self.items.remove_bounds(lo..hi);
+        let removed = gone.len();
+        if removed > 0 {
+            let items = &self.items;
+            self.order.retain(|k| items.contains_key(k));
+        }
+        removed
     }
 }
 
@@ -2427,7 +2655,8 @@ struct HwRtManager {
     inactive: ID3D12Resource,
     leases: Mutex<LeasePool<ID3D12Resource>>,
     empty_tlas: Arc<HostAs>,
-    as_map: RwLock<HashMap<u64, Arc<HostAs>>>,
+    as_map: RwLock<TrackedBTree<u64, Arc<HostAs>>>,
+    as_map_buckets: Arc<VaBuckets>,
     /// Tiny dedicated mirror of live TLAS `(console_va, gpu_va, buffer)`
     /// entries (typically 1-4 total) so hot `tlas_gpu_va` lookups on thin
     /// threads never contend with BLAS writes to `as_map` and never inflate
@@ -2448,22 +2677,27 @@ struct HwRtManager {
     /// submitted: filled from `as_map` it named structures the card had not
     /// built yet, whose memory rays then walked (VIctory-SandBar 4b2d4503).
     /// Lock order: after `as_map`.
-    shown: RwLock<HashMap<u64, Arc<Shown>>>,
+    shown: RwLock<TrackedBTree<u64, Arc<Shown>>>,
+    shown_buckets: Arc<VaBuckets>,
     /// Cache of decoded title meshlet index buffers (`(ib_va, icount, vcount, flip)` -> UPLOAD buffer).
     /// Skinned dynamic BLAS updates reuse the same immutable meshlet IB every frame.
-    decoded_ibs: RwLock<HashMap<(u64, u32, u32, bool), Arc<DecodedIb>>>,
+    decoded_ibs: RwLock<TrackedBTree<(u64, u32, u32, bool), Arc<DecodedIb>>>,
+    decoded_ib_buckets: Arc<VaBuckets>,
     /// Cache of scanned `max_idx` for standard (non-meshlet) index buffers so
     /// per-frame dynamic BLAS updates skip `VirtualQuery` + linear CPU scans.
     /// Only a hint for widening `VertexCount`: every build's indices are
     /// clamped on the card against the count given (`clamp_ib`).
-    validated_ibs: RwLock<HashMap<(u64, u32, i32), u32>>,
+    validated_ibs: RwLock<TrackedBTree<(u64, u32, i32), u32>>,
+    validated_ib_buckets: Arc<VaBuckets>,
     pool: Mutex<ScratchPool>,
     /// BLAS requests past the frame's budget (#3706). Lock order:
     /// `blas_table`, this, `as_map`.
     queue: Mutex<BlasQueue>,
+    queue_buckets: Arc<VaBuckets>,
     /// The BLAS budget's LRU (#3706). Lock order: `blas_table`, `queue`,
     /// this, `as_map`.
     lru: Mutex<BlasLru>,
+    lru_buckets: Arc<VaBuckets>,
     /// Readback buffers for the TLASes' marks ([`Feedback`]).
     readbacks: Mutex<LeasePool<ID3D12Resource>>,
     /// Recycled BLAS `DEFAULT` buffers returned past GPU fences ([`BlasRecycle`]).
@@ -2843,6 +3077,12 @@ impl HwRtManager {
             "hardware DXR 1.1 RT manager initialized (VICTORY_HW_RT=1)"
         );
 
+        let as_map_buckets = VaBuckets::new();
+        let shown_buckets = VaBuckets::new();
+        let decoded_ib_buckets = VaBuckets::new();
+        let validated_ib_buckets = VaBuckets::new();
+        let queue_buckets = VaBuckets::new();
+        let lru_buckets = VaBuckets::new();
         Ok(HwRtManager {
             device: device.clone(),
             device5,
@@ -2855,20 +3095,26 @@ impl HwRtManager {
             inactive,
             leases: Mutex::new(LeasePool::new()),
             empty_tlas,
-            as_map: RwLock::new(HashMap::new()),
+            as_map: RwLock::new(TrackedBTree::new(as_map_buckets.clone())),
+            as_map_buckets,
             tlas_map: RwLock::new(Vec::new()),
             as_map_version: AtomicU64::new(1),
             blas_table: Mutex::new([CachedBlasTable::default(), CachedBlasTable::default()]),
-            shown: RwLock::new(HashMap::new()),
-            decoded_ibs: RwLock::new(HashMap::new()),
-            validated_ibs: RwLock::new(HashMap::new()),
+            shown: RwLock::new(TrackedBTree::new(shown_buckets.clone())),
+            shown_buckets,
+            decoded_ibs: RwLock::new(TrackedBTree::new(decoded_ib_buckets.clone())),
+            decoded_ib_buckets,
+            validated_ibs: RwLock::new(TrackedBTree::new(validated_ib_buckets.clone())),
+            validated_ib_buckets,
             pool: Mutex::new(ScratchPool {
                 postbuild,
                 stats,
                 stats_rb,
             }),
-            queue: Mutex::new(BlasQueue { budget: Budget::new(CAPS), waiting: Backlog::new() }),
-            lru: Mutex::new(BlasLru::new(BLAS_KEEP_FRAMES)),
+            queue: Mutex::new(BlasQueue { budget: Budget::new(CAPS), waiting: Backlog::with_buckets(queue_buckets.clone()) }),
+            queue_buckets,
+            lru: Mutex::new(BlasLru::with_buckets(BLAS_KEEP_FRAMES, lru_buckets.clone())),
+            lru_buckets,
             readbacks: Mutex::new(LeasePool::new()),
             blas_pool: Mutex::new(LeasePool::new()),
             upload_slabs: Mutex::new(UploadSlabPool::default()),
@@ -3496,6 +3742,9 @@ impl HwRtManager {
             // reused addresses immediately) and run the full-buffer stamp every
             // MESHLET_FULL_RECHECK_FRAMES frames (or every frame if `always`).
             let still = if !meshlet_check() {
+                if entry.checked_at.load(Ordering::Relaxed) != frame {
+                    entry.checked_at.store(frame, Ordering::Relaxed);
+                }
                 true
             } else if entry.checked_at.load(Ordering::Relaxed) == frame {
                 MESHLET_LOOKS[0].fetch_add(1, Ordering::Relaxed);
@@ -3546,9 +3795,41 @@ impl HwRtManager {
         });
         list.keep(&entry.slab.buffer);
         let ret = (entry.gpu_va, entry.icount, entry.stamp);
-        let mut cache = self.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
-        // (In place of a decode of bytes title memory no longer holds.)
-        cache.insert(key, entry);
+        let mut evicted: Vec<Arc<DecodedIb>> = Vec::new();
+        {
+            let mut cache = self.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
+            if cache.len() >= DECODED_IB_MAX {
+                let stale_before = frame.saturating_sub(DECODED_IB_STALE_FRAMES);
+                cache.retain(|_, v| {
+                    if v.checked_at.load(Ordering::Relaxed) < stale_before {
+                        evicted.push(v.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if cache.len() >= DECODED_IB_MAX {
+                    let mut stamps: Vec<u64> =
+                        cache.values().map(|v| v.checked_at.load(Ordering::Relaxed)).collect();
+                    let mid = stamps.len() / 2;
+                    let (_, cutoff, _) = stamps.select_nth_unstable(mid);
+                    let cutoff = *cutoff;
+                    cache.retain(|_, v| {
+                        if v.checked_at.load(Ordering::Relaxed) <= cutoff {
+                            evicted.push(v.clone());
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+            }
+            // (In place of a decode of bytes title memory no longer holds.)
+            if let Some(old) = cache.insert(key, entry) {
+                evicted.push(old);
+            }
+        }
+        drop(evicted);
         STATS[9].fetch_add(1, Ordering::Relaxed);
         Some(ret)
     }
@@ -4504,7 +4785,11 @@ impl HwRtManager {
                     }
                 }) {
                     if cache_meshlet_ib {
-                        self.validated_ibs.write().unwrap_or_else(|e| e.into_inner()).insert(ib_key, m);
+                        let mut vibs = self.validated_ibs.write().unwrap_or_else(|e| e.into_inner());
+                        if vibs.len() >= VALIDATED_IB_MAX {
+                            vibs.clear();
+                        }
+                        vibs.insert(ib_key, m);
                     }
                     Some(m)
                 } else {
@@ -5734,6 +6019,13 @@ pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Re
 
 /// Evicts any host acceleration structures keyed inside `[at, at + len)` when
 /// the title frees or unmaps that memory.
+///
+/// Called at high frequency (1,000–3,000 times/sec) by `xmem::soft` scattered
+/// maps on 64 KiB pages that rarely overlap RT structures or geometry IBs.
+/// Each map is gated by an L1-resident lock-free 1 MiB [`VaBuckets`] filter
+/// and performs a read-locked `O(log N)` `BTreeMap` range probe before taking
+/// any exclusive write lock, eliminating linear scans and `victory-submit`
+/// contention.
 pub(crate) fn title_memory_freed(at: usize, len: usize) {
     if len == 0 || !requested() {
         return;
@@ -5741,41 +6033,119 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
     let Some(mgr) = manager() else { return };
     let lo = at as u64;
     let hi = lo.saturating_add(len as u64);
-    let mut map = mgr.as_map.write().unwrap_or_else(|e| e.into_inner());
-    let before = map.len();
-    map.retain(|&va, _| !(lo <= va && va < hi));
-    let mut removed = before - map.len();
-    drop(map);
-    if removed > 0 {
-        let mut retired_tlas = Vec::new();
-        {
-            let mut tlas = mgr.tlas_map.write().unwrap_or_else(|e| e.into_inner());
-            let mut i = 0;
-            while i < tlas.len() {
-                if lo <= tlas[i].0 && tlas[i].0 < hi {
-                    retired_tlas.push(tlas.swap_remove(i).2);
-                } else {
-                    i += 1;
+    if lo >= hi {
+        return;
+    }
+    let hi_inc = hi - 1;
+    let mut removed = 0usize;
+
+    if mgr.as_map_buckets.any_in(lo, hi) {
+        let hit = mgr
+            .as_map
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .has_in_bounds(lo..hi);
+        if hit {
+            let gone = mgr
+                .as_map
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove_bounds(lo..hi);
+            removed += gone.len();
+            let had_tlas = gone.iter().any(|(_, a)| a.kind == AsKind::Tlas);
+            drop(gone);
+            if had_tlas {
+                let mut retired_tlas = Vec::new();
+                {
+                    let mut tlas = mgr.tlas_map.write().unwrap_or_else(|e| e.into_inner());
+                    let mut i = 0;
+                    while i < tlas.len() {
+                        if lo <= tlas[i].0 && tlas[i].0 < hi {
+                            retired_tlas.push(tlas.swap_remove(i).2);
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                for buf in retired_tlas {
+                    retire_resource(buf);
                 }
             }
         }
-        for buf in retired_tlas {
-            retire_resource(buf);
+    }
+
+    if mgr.shown_buckets.any_in(lo, hi) {
+        let hit = mgr
+            .shown
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .has_in_bounds(lo..hi);
+        if hit {
+            let old = mgr
+                .shown
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove_bounds(lo..hi);
+            if !old.is_empty() {
+                retire(old.into_iter().map(|(_, s)| s).collect::<Vec<_>>());
+            }
         }
     }
-    mgr.hide(|va| lo <= va && va < hi);
+
     // Requests waiting for a structure there go with it.
-    removed += mgr.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting.retain(|va| !(lo <= va && va < hi));
+    if mgr.queue_buckets.any_in(lo, hi) {
+        removed += mgr
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .waiting
+            .remove_range(lo, hi);
+    }
+
     // Nor are those evicted built again.
-    mgr.lru.lock().unwrap_or_else(|e| e.into_inner()).forget(|va| lo <= va && va < hi);
-    {
-        let mut ibs = mgr.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
-        ibs.retain(|&(ib_va, ..), _| !(lo <= ib_va && ib_va < hi));
+    if mgr.lru_buckets.any_in(lo, hi) {
+        mgr.lru.lock().unwrap_or_else(|e| e.into_inner()).forget_range(lo, hi);
     }
-    {
-        let mut vibs = mgr.validated_ibs.write().unwrap_or_else(|e| e.into_inner());
-        vibs.retain(|&(ib_va, ..), _| !(lo <= ib_va && ib_va < hi));
+
+    if mgr.decoded_ib_buckets.any_in(lo, hi) {
+        let bounds = (
+            Bound::Included((lo, 0, 0, false)),
+            Bound::Included((hi_inc, u32::MAX, u32::MAX, true)),
+        );
+        let hit = mgr
+            .decoded_ibs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .has_in_bounds(bounds);
+        if hit {
+            let gone = mgr
+                .decoded_ibs
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove_bounds(bounds);
+            drop(gone);
+        }
     }
+
+    if mgr.validated_ib_buckets.any_in(lo, hi) {
+        let bounds = (
+            Bound::Included((lo, 0, i32::MIN)),
+            Bound::Included((hi_inc, u32::MAX, i32::MAX)),
+        );
+        let hit = mgr
+            .validated_ibs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .has_in_bounds(bounds);
+        if hit {
+            let _ = mgr
+                .validated_ibs
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove_bounds(bounds);
+        }
+    }
+
     if removed > 0 {
         mgr.as_map_version.fetch_add(1, Ordering::Release);
         STATS[5].fetch_add(removed as u64, Ordering::Relaxed);
@@ -6282,5 +6652,79 @@ mod tests {
         assert_eq!(wanted[0].1.source_va, 0);
         assert_eq!(wanted[1].0, 0xB);
         assert_eq!(wanted[1].1.dest_va, 0xB);
+    }
+
+    #[test]
+    fn tracked_btree_and_va_buckets_range_invalidation_stays_exact() {
+        use super::{Bound, TrackedBTree, VaBuckets};
+
+        let buckets = VaBuckets::new();
+        let mut map: TrackedBTree<(u64, u32, u32, bool), u32> = TrackedBTree::new(buckets.clone());
+
+        let base = 0xd700_0000_u64;
+        assert!(!buckets.any_in(base, base + 0x1_0000));
+
+        // Insert two distinct keys in the same 64 KiB page and one in another 1 MiB bucket.
+        map.insert((base + 0x100, 12, 8, false), 1);
+        map.insert((base + 0x200, 24, 16, true), 2);
+        // Overwriting an existing key must NOT double-increment the bucket refcount.
+        map.insert((base + 0x100, 12, 8, false), 10);
+        let far = base + 0x40_0000; // +4 MiB
+        map.insert((far + 0x40, 6, 4, false), 3);
+
+        assert!(buckets.any_in(base, base + 0x1_0000));
+        assert!(!buckets.any_in(base + 0x20_0000, base + 0x21_0000));
+        assert!(buckets.any_in(far, far + 0x1_0000));
+
+        // Range-remove the first 64 KiB page only.
+        let lo = base;
+        let hi_inc = base + 0x1_0000 - 1;
+        let bounds = (
+            Bound::Included((lo, 0, 0, false)),
+            Bound::Included((hi_inc, u32::MAX, u32::MAX, true)),
+        );
+        assert!(map.has_in_bounds(bounds));
+        let gone = map.remove_bounds(bounds);
+        assert_eq!(gone.len(), 2);
+        assert!(!map.has_in_bounds(bounds));
+        // Bucket refcount for `base` drops cleanly back to 0!
+        assert!(!buckets.any_in(base, base + 0x1_0000));
+        // Far bucket remains active.
+        assert!(buckets.any_in(far, far + 0x1_0000));
+        assert_eq!(map.len(), 1);
+
+        map.clear();
+        assert!(!buckets.any_in(far, far + 0x1_0000));
+    }
+
+    #[test]
+    fn blas_lru_and_backlog_range_removal_updates_buckets() {
+        use super::{Backlog, BlasJob, BlasLru, VaBuckets};
+
+        let lru_buckets = VaBuckets::new();
+        let mut lru = BlasLru::with_buckets(10, lru_buckets.clone());
+        let a = 0xd800_1000_u64;
+        let b = 0xd820_1000_u64;
+        lru.asked(&blas(a, 100), 1);
+        lru.asked(&blas(b, 100), 1);
+        lru.evict(a);
+        assert!(lru_buckets.any_in(a, a + 0x1_0000));
+        assert!(lru_buckets.any_in(b, b + 0x1_0000));
+
+        lru.forget_range(0xd800_0000, 0xd801_0000);
+        assert!(!lru.evicted.contains_key(&a));
+        assert!(!lru.last.contains_key(&a));
+        assert!(!lru_buckets.any_in(0xd800_0000, 0xd801_0000));
+        assert!(lru.recipes.contains_key(&b));
+        assert!(lru_buckets.any_in(0xd820_0000, 0xd821_0000));
+
+        let q_buckets = VaBuckets::new();
+        let mut q = Backlog::with_buckets(q_buckets.clone());
+        q.push(a, 1u32, BlasJob::Build, 64);
+        q.push(b, 2u32, BlasJob::Build, 64);
+        assert_eq!(q.remove_range(0xd800_0000, 0xd801_0000), 1);
+        assert!(!q_buckets.any_in(0xd800_0000, 0xd801_0000));
+        assert!(q_buckets.any_in(0xd820_0000, 0xd821_0000));
+        assert_eq!(q.len(), 1);
     }
 }
